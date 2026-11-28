@@ -1,0 +1,634 @@
+diff --git a/gnn/dataset_load.py b/gnn/dataset_load.py
+index 026cf68..a108a61 100644
+--- a/gnn/dataset_load.py
++++ b/gnn/dataset_load.py
+@@ -50,6 +50,9 @@ class BasicDataLoader(object):
+                 if len(line['entities']) == 0:
+                     skip_index.add(index)
+                     continue
++                _t = line['subgraph']['tuples']  # [POLO] int64 array: 10k python triples/question would need ~12GB per process
++                if len(_t) > 0 and isinstance(_t[0][0], int):
++                    line['subgraph']['tuples'] = np.asarray(_t, dtype=np.int64)
+                 self.data.append(line)
+                 self.max_facts = max(self.max_facts, 2 * len(line['subgraph']['tuples']))
+                 index += 1
+@@ -91,6 +94,7 @@ class BasicDataLoader(object):
+         Builds necessary dictionaries and stores arguments.
+         """
+         self.data_eff = config['data_eff']
++        self.world, self.rank = config.get('world', 1), config.get('rank', 0)  # [POLO]
+         self.data_name = config['name']
+ 
+         if 'use_inverse_relation' in config:
+@@ -262,7 +266,20 @@ class BasicDataLoader(object):
+             head_list = []
+             rel_list = []
+             tail_list = []
+-            for i, tpl in enumerate(sample['subgraph']['tuples']):
++            # [POLO] vectorised fast path for integer-id tuples (same result as the loop below,
++            # which is ~100x slower for 20k-triple subgraphs)
++            _tps = sample['subgraph']['tuples']
++            _fast = (not os.environ.get('POLO_SLOW')) and (not self.use_inverse_relation) and len(_tps) > 0 and                 isinstance(_tps[0][0], (int, np.integer)) and isinstance(_tps[0][1], (int, np.integer)) and isinstance(_tps[0][2], (int, np.integer))
++            if _fast:
++                _tp = np.asarray(_tps, dtype=np.int64)
++                _k = np.fromiter(g2l.keys(), np.int64, len(g2l))
++                _v = np.fromiter(g2l.values(), np.int64, len(g2l))
++                _o = np.argsort(_k); _k, _v = _k[_o], _v[_o]
++                head_list = _v[np.searchsorted(_k, _tp[:, 0])]
++                tail_list = _v[np.searchsorted(_k, _tp[:, 2])]
++                rel_list = _tp[:, 1].copy()
++                self.kb_fact_rels[next_id, :len(rel_list)] = rel_list
++            for i, tpl in enumerate([] if _fast else sample['subgraph']['tuples']):
+                 sbj, rel, obj = tpl
+                 try:
+                     if isinstance(sbj, dict) and  'text' in sbj:
+@@ -306,8 +323,8 @@ class BasicDataLoader(object):
+             if self.tokenize == 'lstm':
+                 self.query_texts[next_id] = self.tokenizer.tokenize(sample['question'])
+             else:
+-                tokens =  self.tokenizer.encode_plus(text=sample['question'], max_length=self.max_query_word, \
+-                    pad_to_max_length=True, return_attention_mask = False, truncation=True)
++                tokens =  self.tokenizer(sample['question'], max_length=self.max_query_word, \
++                    padding='max_length', return_attention_mask = False, truncation=True)
+                 self.query_texts[next_id] = np.array(tokens['input_ids'])
+ 
+ 
+@@ -415,10 +432,10 @@ class BasicDataLoader(object):
+             
+             for rel_id,words in enumerate(rel_words):
+ 
+-                tokens =  tokenizer.encode_plus(text=' '.join(words), max_length=self.max_rel_words, \
+-                    pad_to_max_length=True, return_attention_mask = False, truncation=True)
+-                tokens_inv =  tokenizer.encode_plus(text=' '.join(words[::-1]), max_length=self.max_rel_words, \
+-                    pad_to_max_length=True, return_attention_mask = False, truncation=True)
++                tokens =  tokenizer(' '.join(words), max_length=self.max_rel_words, \
++                    padding='max_length', return_attention_mask = False, truncation=True)
++                tokens_inv =  tokenizer(' '.join(words[::-1]), max_length=self.max_rel_words, \
++                    padding='max_length', return_attention_mask = False, truncation=True)
+                 self.rel_texts[rel_id] = np.array(tokens['input_ids'])
+                 self.rel_texts_inv[rel_id] = np.array(tokens_inv['input_ids'])
+ 
+@@ -505,16 +522,15 @@ class BasicDataLoader(object):
+                 batch_rels = np.append(batch_rels, rel_array)
+                 batch_ids = np.append(batch_ids, np.full(num_ent_now, i, dtype=int))
+         fact_ids = np.array(range(len(batch_heads)), dtype=int)
+-        head_rels_ids = zip(batch_heads, batch_rels)
+-        head_count = Counter(batch_heads)
+-        # tail_count = Counter(batch_tails)
+-        weight_list = [1.0 / head_count[head] for head in batch_heads]
+-
+-        
+-        head_rels_batch = list(zip(batch_heads, batch_rels))
+-        #print(head_rels_batch)
+-        head_rels_count = Counter(head_rels_batch)
+-        weight_rel_list = [1.0 / head_rels_count[(h,r)] for (h,r) in head_rels_batch]
++        # [POLO] numpy instead of Counter + python list comprehensions (identical values)
++        if len(batch_heads) > 0:
++            _, _inv, _cnt = np.unique(batch_heads, return_inverse=True, return_counts=True)
++            weight_list = 1.0 / _cnt[_inv.reshape(-1)]
++            _key = batch_heads.astype(np.int64) * (int(batch_rels.max()) + 1) + batch_rels
++            _, _inv2, _cnt2 = np.unique(_key, return_inverse=True, return_counts=True)
++            weight_rel_list = 1.0 / _cnt2[_inv2.reshape(-1)]
++        else:
++            weight_list, weight_rel_list = np.zeros(0), np.zeros(0)
+ 
+         #print(head_rels_count)
+ 
+@@ -599,7 +615,9 @@ class SingleDataLoader(BasicDataLoader):
+     def get_batch(self, iteration, batch_size, fact_dropout, q_type=None, test=False):
+         start = batch_size * iteration
+         end = min(batch_size * (iteration + 1), self.num_data)
+-        sample_ids = self.batches[start: end]
++        return self.get_batch_ids(self.batches[start: end], fact_dropout, q_type, test)
++
++    def get_batch_ids(self, sample_ids, fact_dropout, q_type=None, test=False):  # [POLO] explicit ids (micro-batches)
+         self.sample_ids = sample_ids
+         # true_batch_id, sample_ids, seed_dist = self.deal_multi_seed(ori_sample_ids)
+         # self.sample_ids = sample_ids
+@@ -629,6 +647,105 @@ class SingleDataLoader(BasicDataLoader):
+                self.answer_dists[sample_ids]
+ 
+ 
++class KGLoader(BasicDataLoader):
++    """[POLO] Whole-KG loader: every question is answered on the FULL knowledge graph (no per-question
++    subgraph, no question dropped).  The graph (kg.npy: [E,3] head/rel/tail) is stored once and tiled per
++    batch; local entity id == global entity id."""
++
++    def _load_file(self, config, data_type="train"):
++        data_file = config['data_folder'] + data_type + ".json"
++        self.data_file, self.data_type, self.data = data_file, data_type, []
++        print('loading data from', data_file)
++        with open(data_file) as f_in:
++            for line in tqdm(f_in):
++                if data_type == "train" and len(self.data) == config['max_train']:
++                    break
++                line = json.loads(line)
++                if len(line['entities']) == 0:
++                    continue
++                self.data.append(line)
++        kg = np.load(config['data_folder'] + 'kg.npy').astype(np.int64)
++        self.N = len(self.entity2id)
++        self.kg_h, self.kg_r, self.kg_t = kg[:, 0], kg[:, 1], kg[:, 2]
++        self.max_facts = len(kg) + (self.N if self.use_self_loop else 0)
++        self.num_data = len(self.data)
++        self.batches = np.arange(self.num_data)
++
++    def _load_data(self):
++        N = self.N
++        self.max_local_entity = N
++        self.question_id = [d['id'] for d in self.data]
++        self.answer_lists = np.empty(self.num_data, dtype=object)
++        for i, d in enumerate(self.data):
++            self.answer_lists[i] = [int(a) for a in d['answers_cid']]
++        # base fact list shared by every question: KG triples (+ one self loop per entity, as in the original)
++        h, r, t = self.kg_h, self.kg_r, self.kg_t
++        if self.use_self_loop:
++            h = np.concatenate([h, np.arange(N)])
++            t = np.concatenate([t, np.arange(N)])
++            r = np.concatenate([r, np.full(N, self.num_kb_relation - 1)])
++        self.base_h, self.base_r, self.base_t = h, r, t
++        cnt = np.bincount(h, minlength=N)
++        self.base_w = (1.0 / cnt[h]).astype(np.float32)
++        key = h * (self.num_kb_relation + 1) + r
++        _, inv, c2 = np.unique(key, return_inverse=True, return_counts=True)
++        self.base_wr = (1.0 / c2[inv.reshape(-1)]).astype(np.float32)
++        self._prepare_data()
++        print("whole KG: {} entities, {} facts per question, {} questions".format(N, len(h), self.num_data))
++
++    def _prepare_data(self):
++        max_count = max(len(d["question"].split(' ')) for d in self.data)
++        if self.rel_word_emb:
++            self.build_rel_words(self.tokenize)
++        else:
++            self.rel_texts = self.rel_texts_inv = self.ent_texts = None
++        assert self.tokenize != 'lstm', 'whole-KG loader supports the transformer encoders (sbert, bert, ...)'
++        names = {'bert': 'bert-base-uncased', 'roberta': 'roberta-base', 'sbert': 'sentence-transformers/all-MiniLM-L6-v2',
++                 'sbert2': 'sentence-transformers/all-mpnet-base-v2', 't5': 't5-small',
++                 'simcse': 'princeton-nlp/sup-simcse-bert-base-uncased', 'relbert': 'pretrained_lms/sr-simbert/'}
++        self.max_query_word = max_count + 2
++        self.tokenizer = AutoTokenizer.from_pretrained(names[self.tokenize])
++        self.num_word = self.tokenizer.convert_tokens_to_ids(self.tokenizer.pad_token)
++        self.query_texts = np.full((self.num_data, self.max_query_word), self.num_word, dtype=int)
++        for i, d in enumerate(self.data):
++            tok = self.tokenizer(d['question'], max_length=self.max_query_word, padding='max_length',
++                                 return_attention_mask=False, truncation=True)
++            self.query_texts[i] = np.array(tok['input_ids'])
++
++    def _fact_mat(self, B):
++        F_, N = len(self.base_h), self.N
++        off = (np.arange(B, dtype=np.int64) * N)[:, None]
++        heads = (self.base_h[None, :] + off).ravel()
++        tails = (self.base_t[None, :] + off).ravel()
++        rels = np.tile(self.base_r, B)
++        ids = np.repeat(np.arange(B, dtype=np.int64), F_)
++        return (heads, rels, tails, ids, np.arange(B * F_, dtype=np.int64),
++                np.tile(self.base_w, B), np.tile(self.base_wr, B))
++
++    def get_batch(self, iteration, batch_size, fact_dropout, q_type=None, test=False):
++        start = batch_size * iteration
++        end = min(batch_size * (iteration + 1), self.num_data)
++        return self.get_batch_ids(self.batches[start: end], fact_dropout, q_type, test)
++
++    def get_batch_ids(self, sample_ids, fact_dropout, q_type=None, test=False):
++        self.sample_ids = sample_ids
++        B, N = len(sample_ids), self.N
++        cand = np.tile(np.arange(N, dtype=np.int64), (B, 1))
++        query = np.zeros((B, N), dtype=float)
++        seed = np.zeros((B, N), dtype=float)
++        ans = np.zeros((B, N), dtype=float)
++        for b, sid in enumerate(sample_ids):
++            tops = [int(e) for e in self.data[sid]['entities']]
++            query[b, tops] = 1.0
++            seed[b, tops] = 1.0 / len(tops)
++            ans[b, self.answer_lists[sid]] = 1.0
++            if self.data_name != 'cwq':
++                cand[b, tops] = N          # topic entities are not answer candidates (as in the original)
++        q_input = self.deal_q_type(q_type)
++        out = (cand, query, self._fact_mat(B), q_input, seed, None, ans)
++        return out + (self.answer_lists[sample_ids],) if test else out
++
++
+ def load_dict(filename):
+     word2id = dict()
+     with open(filename, encoding='utf-8') as f_in:
+@@ -657,15 +774,16 @@ def load_data(config, tokenize):
+     word2id = load_dict(config['data_folder'] + config['word2id'])
+     relation2id = load_dict(config['data_folder'] + config['relation2id'])
+     
++    Loader = KGLoader if config.get('whole_kg') else SingleDataLoader   # [POLO] whole-KG mode
+     if config["is_eval"]:
+         train_data = None
+-        valid_data = SingleDataLoader(config, word2id, relation2id, entity2id, tokenize, data_type="dev")
+-        test_data = SingleDataLoader(config, word2id, relation2id, entity2id, tokenize, data_type="test")
++        valid_data = Loader(config, word2id, relation2id, entity2id, tokenize, data_type="dev")
++        test_data = Loader(config, word2id, relation2id, entity2id, tokenize, data_type="test")
+         num_word = test_data.num_word
+     else:
+-        train_data = SingleDataLoader(config, word2id, relation2id, entity2id, tokenize, data_type="train")
+-        valid_data = SingleDataLoader(config, word2id, relation2id, entity2id, tokenize, data_type="dev")
+-        test_data = SingleDataLoader(config, word2id, relation2id, entity2id, tokenize, data_type="test")
++        train_data = Loader(config, word2id, relation2id, entity2id, tokenize, data_type="train")
++        valid_data = Loader(config, word2id, relation2id, entity2id, tokenize, data_type="dev")
++        test_data = Loader(config, word2id, relation2id, entity2id, tokenize, data_type="test")
+         num_word = train_data.num_word
+     relation_texts = test_data.rel_texts
+     relation_texts_inv = test_data.rel_texts_inv
+diff --git a/gnn/evaluate.py b/gnn/evaluate.py
+index 1a95054..67bec94 100644
+--- a/gnn/evaluate.py
++++ b/gnn/evaluate.py
+@@ -145,6 +145,7 @@ class Evaluator:
+         id2entity = self.id2entity
+         eval_loss, eval_acc, eval_max_acc = [], [], []
+         f1s, hits, ems,  precisions, recalls = [], [], [], [], []
++        rk = {'Hit1': [], 'Hit5': [], 'Recall10': [], 'Recall20': [], 'MRR': []}  # [POLO] ranking metrics
+         valid_data.reset_batches(is_sequential=True)
+         num_epoch = math.ceil(valid_data.num_data / test_batch_size)
+         if write_info and self.file_write is None:
+@@ -153,6 +154,14 @@ class Evaluator:
+             self.file_write = open(filename, "w")
+         case_ct = {}
+         max_local_entity = valid_data.max_local_entity
++        # [POLO] trace file: full ranked node set per question, for error analysis / other metrics
++        _names = None
++        _np = os.path.join(self.args['data_folder'], 'entity_names.json')
++        if os.path.exists(_np):
++            _names = json.load(open(_np, encoding='utf-8'))
++        _trace = open(os.path.join(self.args['checkpoint_dir'], "{}_{}_trace.jsonl".format(
++            self.args['experiment_name'], getattr(valid_data, 'data_type', 'eval'))), 'w', encoding='utf-8')
++        _nm = (lambda e: _names[e] if _names is not None and 0 <= e < len(_names) else str(e))
+         ignore_prob = (1 - eps) / max_local_entity
+         for iteration in tqdm(range(num_epoch)):
+             batch = valid_data.get_batch(iteration, test_batch_size, fact_dropout=0.0, test=True)
+@@ -206,6 +215,16 @@ class Evaluator:
+                     if p < ignore_prob:
+                         continue
+                     candidate2prob.append((c, p))
++                # [POLO] full-ranking metrics (GNN-RAG only reports F1/Hit@1/EM)
++                _srt = sorted(candidate2prob, key=lambda x: x[1], reverse=True)
++                ranked = [c for c, _ in _srt]
++                gold = set(answers)
++                pos = [i + 1 for i, c in enumerate(ranked) if c in gold]
++                rk['Hit1'].append(float(len(pos) > 0 and pos[0] == 1))
++                rk['Hit5'].append(float(len(pos) > 0 and pos[0] <= 5))
++                rk['Recall10'].append(sum(1 for r in pos if r <= 10) / max(len(gold), 1))
++                rk['Recall20'].append(sum(1 for r in pos if r <= 20) / max(len(gold), 1))
++                rk['MRR'].append(1.0 / pos[0] if pos else 0.0)
+                 precision, recall, f1, hit, em, case, retrived , ans = f1_and_hits(answers, candidate2prob, self.id2entity, self.entity2name ,eps)
+                 if write_info:
+                     tp_obj = obj_list[batch_id]
+@@ -216,6 +235,22 @@ class Evaluator:
+                     tp_obj['hit'] = hit
+                     tp_obj['em'] = em
+                     tp_obj['cand'] = retrived
++                    # [POLO] trace: ranked candidate nodes (global KG ids), gold, topic, reasoning relations
++                    _rank_of = {c: r + 1 for r, c in enumerate(ranked)}
++                    _local = set(int(c) for c in candidates if c != pad_ent_id)
++                    _item = valid_data.data[valid_data.sample_ids[batch_id]]
++                    _topic = [int(e) for e in _item['entities']]
++                    _trace.write(json.dumps(dict(
++                        id=_item.get('id'),
++                        question=_item.get('question'),
++                        topic=[dict(id=t, name=_nm(t)) for t in _topic],
++                        gold=[dict(id=int(a), name=_nm(int(a)), in_graph=int(a) in _local,
++                                   rank=_rank_of.get(int(a))) for a in answers],
++                        n_candidates=len(candidate2prob),
++                        retrieved_cutoff=[r[0] for r in retrived],  # original GNN-RAG answer set (cum. prob > eps)
++                        ranked=[dict(id=int(c), name=_nm(int(c)), prob=float(p)) for c, p in _srt[:500]],
++                        rel_actions=[tp_obj[j].get('rel_action') for j in range(self.model.num_iter) if j in tp_obj],
++                        hit=hit, f1=f1, em=em), ensure_ascii=False) + chr(10))
+                     self.file_write.write(json.dumps(tp_obj) + "\n")
+                 case_ct.setdefault(case, 0)
+                 case_ct[case] += 1
+@@ -234,6 +269,16 @@ class Evaluator:
+         print('avg_recall', np.mean(recalls))
+         
+         print(case_ct)
++        _trace.close()
++        # [POLO] dump ranking metrics next to the .info file
++        import json as _json
++        _m = {k: float(np.mean(v)) for k, v in rk.items()}
++        _m.update(F1=float(np.mean(f1s)), Hits=float(np.mean(hits)), EM=float(np.mean(ems)),
++                  Precision=float(np.mean(precisions)), Recall=float(np.mean(recalls)), n=len(f1s))
++        print('POLO_METRICS', _json.dumps(_m))
++        with open(os.path.join(self.args['checkpoint_dir'], "{}_{}_metrics.json".format(
++                self.args['experiment_name'], getattr(valid_data, 'data_type', 'eval'))), 'w') as _f:
++            _json.dump(_m, _f, indent=1)
+         if write_info:
+             self.file_write.close()
+             self.file_write = None
+diff --git a/gnn/main.py b/gnn/main.py
+index ec0ef29..2de309e 100644
+--- a/gnn/main.py
++++ b/gnn/main.py
+@@ -15,6 +15,16 @@ add_parse_args(parser)
+ args = parser.parse_args()
+ args.use_cuda = torch.cuda.is_available()
+ 
++# [POLO] optional multi-GPU data parallelism: launch with  torchrun --nproc_per_node=N main.py ...
++args.world = int(os.environ.get('WORLD_SIZE', '1'))
++args.rank = int(os.environ.get('RANK', '0'))
++if args.world > 1:
++    import datetime
++    import torch.distributed as dist
++    if args.use_cuda:
++        torch.cuda.set_device(int(os.environ.get('LOCAL_RANK', args.rank)))
++    dist.init_process_group('nccl' if args.use_cuda else 'gloo', timeout=datetime.timedelta(hours=3))
++
+ np.random.seed(args.seed)
+ torch.manual_seed(args.seed)
+ if args.experiment_name == None:
+@@ -27,9 +37,11 @@ if args.experiment_name == None:
+ 
+ 
+ def main():
+-    if not os.path.exists(args.checkpoint_dir):
+-        os.mkdir(args.checkpoint_dir)
++    os.makedirs(args.checkpoint_dir, exist_ok=True)  # [POLO] nested dir (checkpoint/<dataset>/), safe with several ranks
+     logger = create_logger(args)
++    if args.rank != 0:  # [POLO] only rank 0 reports
++        import logging
++        logging.getLogger().setLevel(logging.WARNING)
+     trainer = Trainer_KBQA(args=vars(args), model_name=args.model_name, logger=logger)
+     if not args.is_eval:
+         trainer.train(0, args.num_epoch - 1)
+diff --git a/gnn/modules/kg_reasoning/base_gnn.py b/gnn/modules/kg_reasoning/base_gnn.py
+index 7998526..8aa0f1e 100755
+--- a/gnn/modules/kg_reasoning/base_gnn.py
++++ b/gnn/modules/kg_reasoning/base_gnn.py
+@@ -1,5 +1,9 @@
+ import torch
+ import numpy as np
++
++# [POLO] stack numpy arrays instead of building tensors from lists of ndarrays (very slow)
++def _lt(*a):
++    return torch.from_numpy(np.stack([np.asarray(x) for x in a]).astype(np.int64))
+ from collections import defaultdict
+ 
+ VERY_NEG_NUMBER = -100000000000
+@@ -23,13 +27,13 @@ class BaseGNNLayer(torch.nn.Module):
+         batch_size = self.batch_size
+         max_local_entity = self.max_local_entity
+         self.num_fact = num_fact
+-        fact2head = torch.LongTensor([batch_heads, fact_ids]).to(self.device)
+-        fact2tail = torch.LongTensor([batch_tails, fact_ids]).to(self.device)
+-        head2fact = torch.LongTensor([fact_ids, batch_heads]).to(self.device)
+-        tail2fact = torch.LongTensor([fact_ids, batch_tails]).to(self.device)
+-        head2tail = torch.LongTensor([batch_heads, batch_tails]).to(self.device)
+-        rel2fact = torch.LongTensor([fact_ids, batch_rels + batch_ids * num_relation]).to(self.device)
+-        fact2rel = torch.LongTensor([batch_rels + batch_ids * num_relation, fact_ids]).to(self.device)
++        fact2head = _lt(batch_heads, fact_ids).to(self.device)
++        fact2tail = _lt(batch_tails, fact_ids).to(self.device)
++        head2fact = _lt(fact_ids, batch_heads).to(self.device)
++        tail2fact = _lt(fact_ids, batch_tails).to(self.device)
++        head2tail = _lt(batch_heads, batch_tails).to(self.device)
++        rel2fact = _lt(fact_ids, batch_rels + batch_ids * num_relation).to(self.device)
++        fact2rel = _lt(batch_rels + batch_ids * num_relation, fact_ids).to(self.device)
+         self.batch_rels = torch.LongTensor(batch_rels).to(self.device)
+         self.batch_ids = torch.LongTensor(batch_ids).to(self.device)
+         self.batch_heads = torch.LongTensor(batch_heads).to(self.device)
+diff --git a/gnn/modules/layer_init.py b/gnn/modules/layer_init.py
+index ffecba0..45b8172 100755
+--- a/gnn/modules/layer_init.py
++++ b/gnn/modules/layer_init.py
+@@ -1,5 +1,10 @@
+ 
+ import torch
++import numpy as np
++
++# [POLO] stack numpy arrays instead of building tensors from lists of ndarrays (very slow)
++def _lt(*a):
++    return torch.from_numpy(np.stack([np.asarray(x) for x in a]).astype(np.int64))
+ import torch.nn as nn
+ import torch.nn.functional as F
+ VERY_NEG_NUMBER = -100000000000
+@@ -32,8 +37,8 @@ class TypeLayer(nn.Module):
+         num_fact = len(fact_ids)
+         batch_size, max_local_entity = local_entity.size()
+         hidden_size = self.in_features
+-        fact2head = torch.LongTensor([batch_heads, fact_ids]).to(self.device)
+-        fact2tail = torch.LongTensor([batch_tails, fact_ids]).to(self.device)
++        fact2head = _lt(batch_heads, fact_ids).to(self.device)
++        fact2tail = _lt(batch_tails, fact_ids).to(self.device)
+         batch_rels = torch.LongTensor(batch_rels).to(self.device)
+         batch_ids = torch.LongTensor(batch_ids).to(self.device)
+         if self.norm_rel:
+diff --git a/gnn/parsing.py b/gnn/parsing.py
+index 1360bf5..cef38f6 100644
+--- a/gnn/parsing.py
++++ b/gnn/parsing.py
+@@ -54,6 +54,13 @@ def add_shared_args(parser):
+     # model options
+ 
+     parser.add_argument('--is_eval', action='store_true')
++    parser.add_argument('--early_stop', default=10, type=int)  # [POLO] stop after N consecutive dev evaluations whose Hit@1 is more than early_stop_tol below the best (0 = off)
++    parser.add_argument('--early_stop_tol', default=0.02, type=float)
++    parser.add_argument('--skip_test_eval', action='store_true')
++    parser.add_argument('--whole_kg', action='store_true')       # [POLO] every question on the full KG (data_folder/kg.npy)
++    parser.add_argument('--micro_batch', default=0, type=int)    # [POLO] samples per forward pass and GPU (0 = the whole share); gradients are accumulated to batch_size
++    parser.add_argument('--resume', action='store_true')         # [POLO] continue from <experiment>-last.ckpt
++    parser.add_argument('--max_hours', default=1e9, type=float)  # [POLO] wall-clock training budget  # [POLO] don't evaluate test every eval_every epochs
+     parser.add_argument('--checkpoint_dir', default='checkpoint/pretrain/', type=str)
+     parser.add_argument('--log_level', type=str, default='info')
+     parser.add_argument('--experiment_name', default='', type=str)
+@@ -78,8 +85,9 @@ def add_parse_args(parser):
+     parser_graftnet = subparsers.add_parser("GraftNet")
+     create_parser_graftnet(parser_graftnet)
+ 
+-    parser_nutrea = subparsers.add_parser("NuTrea")
+-    create_parser_nutrea(parser_nutrea)
++    # [POLO] upstream bug: create_parser_nutrea is never defined -> disabled
++    # parser_nutrea = subparsers.add_parser("NuTrea")
++    # create_parser_nutrea(parser_nutrea)
+ 
+ 
+ def create_parser_rearev(parser):
+diff --git a/gnn/train_model.py b/gnn/train_model.py
+index 1b72291..dfe9910 100644
+--- a/gnn/train_model.py
++++ b/gnn/train_model.py
+@@ -69,6 +69,12 @@ class Trainer_KBQA(object):
+                                        relation2id=self.relation2id, device=self.device)
+         self.load_pretrain()
+         self.optim_def()
++        self.world, self.rank = args.get('world', 1), args.get('rank', 0)  # [POLO]
++        self._epoch = 0
++        if self.world > 1:
++            import torch.distributed as dist
++            for t in list(self.model.parameters()) + list(self.model.buffers()):
++                dist.broadcast(t.data, 0)  # identical start on every GPU
+         
+         self.num_relation =  self.num_kb_relation
+         self.num_entity = len(self.entity2id)
+@@ -126,6 +132,16 @@ class Trainer_KBQA(object):
+         # eval_acc = inference(self.model, self.valid_data, self.entity2id, self.args)
+         # self.evaluate(self.test_data, self.test_batch_size)
+         print("Start Training------------------")
++        last_path = os.path.join(self.args['checkpoint_dir'], "{}-last.ckpt".format(self.args['experiment_name']))
++        spent = 0.0
++        if self.args.get('resume') and os.path.exists(last_path):   # [POLO] continue after a crash / retry
++            ck = torch.load(last_path, map_location=self.device)
++            self.model.load_state_dict(ck['model_state_dict'], strict=False)
++            self.optim_model.load_state_dict(ck['optim'])
++            self.best_h1, self.best_f1, self._no_improve = ck['best_h1'], ck['best_f1'], ck['no_improve']
++            self._epoch, spent, start_epoch = ck['epoch'] + 1, ck['spent'], ck['epoch'] + 1
++            self.logger.info("Resumed from {} at epoch {} (best H1 {:.4f})".format(last_path, start_epoch, self.best_h1))
++        t_train0 = time.time() - spent * 3600
+         for epoch in range(start_epoch, end_epoch + 1):
+             st = time.time()
+             loss, extras, h1_list_all, f1_list_all = self.train_epoch()
+@@ -136,7 +152,7 @@ class Trainer_KBQA(object):
+             self.logger.info("Epoch: {}, loss : {:.4f}, time: {}".format(epoch + 1, loss, time.time() - st))
+             self.logger.info("Training h1 : {:.4f}, f1 : {:.4f}".format(np.mean(h1_list_all), np.mean(f1_list_all)))
+             
+-            if (epoch + 1) % eval_every == 0:
++            if (epoch + 1) % eval_every == 0 and self.rank == 0:  # [POLO] rank 0 evaluates / saves
+                 eval_f1, eval_h1, eval_em = self.evaluate(self.valid_data, self.test_batch_size)
+                 self.logger.info("EVAL F1: {:.4f}, H1: {:.4f}, EM {:.4f}".format(eval_f1, eval_h1, eval_em))
+                 # eval_f1, eval_h1 = self.evaluate(self.test_data, self.test_batch_size)
+@@ -155,8 +171,23 @@ class Trainer_KBQA(object):
+                         self.logger.info("BEST EVAL F1: {:.4f}".format(eval_f1))
+                         do_test = True
+ 
+-                eval_f1, eval_h1, eval_em = self.evaluate(self.test_data, self.test_batch_size)
+-                self.logger.info("TEST F1: {:.4f}, H1: {:.4f}, EM {:.4f}".format(eval_f1, eval_h1, eval_em))
++                # [POLO] early stopping on the dev set (new best Hit@1 or F1 resets the counter)
++                # a new best resets the counter; a dev Hit@1 more than `early_stop_tol` below the best counts as a
++                # "drop"; a value back within the tolerance resets it too
++                if eval_h1 < self.best_h1 - self.args.get('early_stop_tol', 0.02):
++                    self._no_improve = getattr(self, '_no_improve', 0) + 1
++                else:
++                    self._no_improve = 0
++                _pat = self.args.get('early_stop', 0)
++                self._stop_flag = bool(_pat > 0 and self._no_improve >= _pat)
++                if (time.time() - t_train0) / 3600 > self.args.get('max_hours', 1e9):
++                    self._stop_flag = True
++                    self.logger.info("Time budget of {} h reached -> stopping".format(self.args.get('max_hours')))
++                if self._stop_flag:
++                    self.logger.info("Early stop: dev Hit@1 more than {} below the best for {} evaluations in a row".format(self.args.get('early_stop_tol', 0.02), self._no_improve))
++                if not self.args.get('skip_test_eval'):  # [POLO] test is evaluated after training anyway
++                    eval_f1, eval_h1, eval_em = self.evaluate(self.test_data, self.test_batch_size)
++                    self.logger.info("TEST F1: {:.4f}, H1: {:.4f}, EM {:.4f}".format(eval_f1, eval_h1, eval_em))
+                 # if do_test:
+                 #     eval_f1, eval_h1 = self.evaluate(self.test_data, self.test_batch_size)
+                 #     self.logger.info("TEST F1: {:.4f}, H1: {:.4f}".format(eval_f1, eval_h1))
+@@ -174,29 +205,40 @@ class Trainer_KBQA(object):
+                 # if self.reset_time >= 5:
+                 #     self.logger.info('No improvement after 5 evaluation. Early Stopping.')
+                 #     break
+-        self.save_ckpt("final")
+-        self.logger.info('Train Done! Evaluate on testset with saved model')
+-        print("End Training------------------")
+-        self.evaluate_best()
++            if self.rank == 0:   # [POLO] last checkpoint (model + optimizer + bookkeeping) for resuming
++                torch.save({'model_state_dict': self.model.state_dict(), 'optim': self.optim_model.state_dict(),
++                            'epoch': epoch, 'best_h1': self.best_h1, 'best_f1': self.best_f1,
++                            'no_improve': getattr(self, '_no_improve', 0),
++                            'spent': (time.time() - t_train0) / 3600}, last_path)
++            if (epoch + 1) % eval_every == 0:  # [POLO] share rank 0's early-stop decision (also syncs the ranks)
++                _st = torch.tensor([float(getattr(self, '_stop_flag', False))], device=self.device)
++                if self.world > 1:
++                    import torch.distributed as dist
++                    dist.broadcast(_st, 0)
++                if _st.item() > 0:
++                    break
++        if self.rank == 0:
++            self.save_ckpt("final")
++            self.logger.info('Train Done! Evaluate on testset with saved model')
++            print("End Training------------------")
++            self.evaluate_best()
++        if self.world > 1:
++            import torch.distributed as dist
++            dist.barrier()
++        if os.environ.get('POLO_CHECK_SYNC'):  # [POLO] debugging: parameters must be identical on all ranks
++            print('SYNC_CHECK rank', self.rank, sum(p.double().sum().item() for p in self.model.parameters()))
+ 
+     def evaluate_best(self):
+-        filename = os.path.join(self.args['checkpoint_dir'], "{}-h1.ckpt".format(self.args['experiment_name']))
+-        self.load_ckpt(filename)
+-        eval_f1, eval_h1, eval_em = self.evaluate(self.test_data, self.test_batch_size, write_info=False)
+-        self.logger.info("Best h1 evaluation")
+-        self.logger.info("TEST F1: {:.4f}, H1: {:.4f}, EM {:.4f}".format(eval_f1, eval_h1, eval_em))
+-
+-        filename = os.path.join(self.args['checkpoint_dir'], "{}-f1.ckpt".format(self.args['experiment_name']))
+-        self.load_ckpt(filename)
+-        eval_f1, eval_h1, eval_em = self.evaluate(self.test_data, self.test_batch_size,  write_info=False)
+-        self.logger.info("Best f1 evaluation")
+-        self.logger.info("TEST F1: {:.4f}, H1: {:.4f}, EM {:.4f}".format(eval_f1, eval_h1, eval_em))
+-
+-        filename = os.path.join(self.args['checkpoint_dir'], "{}-final.ckpt".format(self.args['experiment_name']))
+-        self.load_ckpt(filename)
+-        eval_f1, eval_h1, eval_em = self.evaluate(self.test_data, self.test_batch_size, write_info=False)
+-        self.logger.info("Final evaluation")
+-        self.logger.info("TEST F1: {:.4f}, H1: {:.4f}, EM {:.4f}".format(eval_f1, eval_h1, eval_em))
++        # [POLO] a checkpoint exists only once its metric beat the previous best (> 0); evaluate whichever exist
++        for tag, title in (("h1", "Best h1 evaluation"), ("f1", "Best f1 evaluation"), ("final", "Final evaluation")):
++            filename = os.path.join(self.args['checkpoint_dir'], "{}-{}.ckpt".format(self.args['experiment_name'], tag))
++            if not os.path.exists(filename):
++                self.logger.info("{}: no checkpoint (metric never improved)".format(title))
++                continue
++            self.load_ckpt(filename)
++            eval_f1, eval_h1, eval_em = self.evaluate(self.test_data, self.test_batch_size, write_info=False)
++            self.logger.info(title)
++            self.logger.info("TEST F1: {:.4f}, H1: {:.4f}, EM {:.4f}".format(eval_f1, eval_h1, eval_em))
+ 
+     def evaluate_single(self, filename):
+         if filename is not None:
+@@ -208,7 +250,12 @@ class Trainer_KBQA(object):
+ 
+     def train_epoch(self):
+         self.model.train()
++        if self.world > 1:  # [POLO] same permutation on every rank
++            np.random.seed(self.args['seed'] + self._epoch)
++        self._epoch += 1
+         self.train_data.reset_batches(is_sequential=False)
++        if self.world > 1:
++            np.random.seed(self.args['seed'] * 7 + self._epoch * 13 + self.rank)
+         losses = []
+         actor_losses = []
+         ent_losses = []
+@@ -216,19 +263,35 @@ class Trainer_KBQA(object):
+         h1_list_all = []
+         f1_list_all = []
+         for iteration in tqdm(range(num_epoch)):
+-            batch = self.train_data.get_batch(iteration, self.args['batch_size'], self.args['fact_drop'])
+-            
++            bs = self.args['batch_size']
++            ids_all = self.train_data.batches[bs * iteration: bs * (iteration + 1)]
++            n_total = len(ids_all)
++            mine = ids_all[self.rank::self.world] if self.world > 1 else ids_all   # this GPU's share of the global batch
++            micro = self.args.get('micro_batch', 0) or max(len(mine), 1)
++            if os.environ.get('POLO_SAFE'):          # retry after a failed attempt: half the samples per forward pass
++                micro = max(1, micro // 2)
+             self.optim_model.zero_grad()
+-            loss, _, _, tp_list = self.model(batch, training=True)
+-            # if tp_list is not None:
+-            h1_list, f1_list = tp_list
+-            h1_list_all.extend(h1_list)
+-            f1_list_all.extend(f1_list)
+-            loss.backward()
++            for k in range(0, len(mine), micro):
++                chunk = mine[k:k + micro]
++                batch = self.train_data.get_batch_ids(chunk, self.args['fact_drop'])
++                loss, _, _, tp_list = self.model(batch, training=True)
++                h1_list, f1_list = tp_list
++                h1_list_all.extend(h1_list)
++                f1_list_all.extend(f1_list)
++                # loss is a mean over the chunk -> weight by chunk/global batch: summed gradient == gradient of the
++                # mean loss over the whole global batch (identical to single-GPU, single-pass training)
++                (loss * (len(chunk) / n_total)).backward()
++                losses.append(loss.item())
++            if self.world > 1:
++                import torch.distributed as dist
++                for prm in self.model.parameters():
++                    if prm.requires_grad:
++                        g = prm.grad if prm.grad is not None else torch.zeros_like(prm)
++                        dist.all_reduce(g)
++                        prm.grad = g
+             torch.nn.utils.clip_grad_norm_([param for name, param in self.model.named_parameters()],
+                                            self.args['gradient_clip'])
+             self.optim_model.step()
+-            losses.append(loss.item())
+         extras = [0, 0]
+         return np.mean(losses), extras, h1_list_all, f1_list_all
+ 

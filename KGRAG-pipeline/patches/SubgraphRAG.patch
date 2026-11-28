@@ -1,0 +1,343 @@
+diff --git a/retrieve/eval.py b/retrieve/eval.py
+index 3f8a739..0642b6a 100644
+--- a/retrieve/eval.py
++++ b/retrieve/eval.py
+@@ -1,10 +1,12 @@
++import os
+ import numpy as np
+ import pandas as pd
+ import torch
+ 
+ def main(args):
+     pred_dict = torch.load(args.path)
+-    gpt_triple_dict = torch.load(f'data_files/{args.dataset}/gpt_triples.pth')
++    gpt_path = f'data_files/{args.dataset}/gpt_triples.pth'  # [POLO] absent for adint/pharmkg
++    gpt_triple_dict = torch.load(gpt_path) if os.path.exists(gpt_path) else dict()
+     k_list = [int(k) for k in args.k_list.split(',')]
+     
+     metric_dict = dict()
+@@ -66,7 +68,7 @@ if __name__ == '__main__':
+     from argparse import ArgumentParser
+     parser = ArgumentParser()
+     parser.add_argument('-d', '--dataset', type=str, required=True, 
+-                        choices=['webqsp', 'cwq'], help='Dataset name')
++                        choices=['webqsp', 'cwq', 'adint', 'pharmkg'], help='Dataset name')
+     parser.add_argument('-p', '--path', type=str, required=True,
+                         help='Path to retrieval result')
+     parser.add_argument('--k_list', type=str, default='50,100,200,400',
+diff --git a/retrieve/inference.py b/retrieve/inference.py
+index d8fe6bc..0009ffc 100644
+--- a/retrieve/inference.py
++++ b/retrieve/inference.py
+@@ -14,6 +14,7 @@ def main(args):
+     cpt = torch.load(args.path, map_location='cpu')
+     config = cpt['config']
+     set_seed(config['env']['seed'])
++    torch.backends.cuda.matmul.allow_tf32 = True  # [POLO] speed (matters on Ampere+, harmless on T4)
+     torch.set_num_threads(config['env']['num_threads'])
+     
+     infer_set = RetrieverDataset(
+@@ -39,10 +40,11 @@ def main(args):
+         target_relevant_triples = []
+ 
+         if len(h_id_tensor) != 0:
+-            pred_triple_logits = model(
+-                h_id_tensor, r_id_tensor, t_id_tensor, q_emb, entity_embs,
+-                num_non_text_entities, relation_embs, topic_entity_one_hot)
+-            pred_triple_scores = torch.sigmoid(pred_triple_logits).reshape(-1)
++            with torch.autocast('cuda', dtype=torch.float16):  # [POLO] fp16 autocast (speed)
++                pred_triple_logits = model(
++                    h_id_tensor, r_id_tensor, t_id_tensor, q_emb, entity_embs,
++                    num_non_text_entities, relation_embs, topic_entity_one_hot)
++            pred_triple_scores = torch.sigmoid(pred_triple_logits.float()).reshape(-1)
+             top_K_results = torch.topk(pred_triple_scores, 
+                                        min(args.max_K, len(pred_triple_scores)))
+             top_K_scores = top_K_results.values.cpu().tolist()
+diff --git a/retrieve/src/dataset/retriever.py b/retrieve/src/dataset/retriever.py
+index 0c8b0d8..a61e8a1 100644
+--- a/retrieve/src/dataset/retriever.py
++++ b/retrieve/src/dataset/retriever.py
+@@ -7,6 +7,70 @@ import torch.nn.functional as F
+ 
+ from tqdm import tqdm
+ 
++
++def _fast_triple_scores(sample):
++    """[POLO] scipy re-implementation of RetrieverDataset._extract_paths_and_score (identical output):
++    triples lying on ANY shortest directed path q->a or a->q (the shorter direction wins when both
++    exist); duplicate (h,t) pairs keep only the last triple id, exactly like nx.DiGraph.add_edge."""
++    from scipy.sparse import coo_matrix
++    from scipy.sparse.csgraph import dijkstra
++    h = np.asarray(sample['h_id_list'], dtype=np.int64)
++    t = np.asarray(sample['t_id_list'], dtype=np.int64)
++    num_triples = len(h)
++    scores = torch.zeros(num_triples)
++    if num_triples == 0 or len(sample['q_entity_id_list']) == 0 or len(sample['a_entity_id_list']) == 0:
++        return scores, None
++    n = int(max(h.max(), t.max()) + 1)
++    n = max(n, max(sample['q_entity_id_list']) + 1, max(sample['a_entity_id_list']) + 1)
++    key = h * n + t
++    rev_first = np.unique(key[::-1], return_index=True)          # last occurrence of each pair
++    uk, idx = rev_first[0], num_triples - 1 - rev_first[1]
++    U, V = uk // n, uk % n
++    A = coo_matrix((np.ones(len(U)), (U, V)), shape=(n, n)).tocsr()
++    AT = A.T.tocsr()
++    fwd = lambda x: dijkstra(A, directed=True, indices=x, unweighted=True)
++    rev = lambda x: dijkstra(AT, directed=True, indices=x, unweighted=True)
++    qs, as_ = sample['q_entity_id_list'], sample['a_entity_id_list']
++    fq, rq = {q: fwd(q) for q in qs}, {q: rev(q) for q in qs}
++    fa, ra = {a: fwd(a) for a in set(as_)}, {a: rev(a) for a in set(as_)}
++    max_len = None
++    for q in qs:
++        for a in as_:
++            Df, Db = fq[q][a], fa[a][q]
++            f_ok, b_ok = np.isfinite(Df), np.isfinite(Db)
++            if not (f_ok or b_ok):
++                continue
++            if f_ok and b_ok:
++                m = min(Df, Db)
++                f_ok, b_ok = Df == m, Db == m
++            L = int(Df) if f_ok else int(Db)
++            max_len = L if max_len is None else max(max_len, L)
++            if f_ok and L > 0:
++                scores[idx[(fq[q][U] + 1 + ra[a][V]) == Df]] = 1.
++            if b_ok and L > 0:
++                scores[idx[(fa[a][U] + 1 + rq[q][V]) == Db]] = 1.
++    return scores, max_len
++
++
++class GlobalEmb:
++    """[POLO] Global fp16 embedding table; builds the per-sample dict the original code expects."""
++    def __init__(self, t):
++        dev = torch.device('cuda:0') if torch.cuda.is_available() else torch.device('cpu')
++        for k in ('entity_emb', 'relation_emb', 'q_emb'):
++            t[k] = t[k].to(dev)
++        self.t = t
++
++    def gather(self, sample):
++        t = self.t
++        ent = [t['entity_index'][x] for x in sample['text_entity_list']]
++        rel = [t['relation_index'][x] for x in sample['relation_list']]
++        return {
++            'q_emb': t['q_emb'][t['q_index'][sample['id']]].float().unsqueeze(0),  # on GPU
++            'entity_embs': t['entity_emb'][ent].float() if ent else torch.zeros(0, t['entity_emb'].shape[1]),
++            'relation_embs': t['relation_emb'][rel].float() if rel else torch.zeros(0, t['relation_emb'].shape[1]),
++        }
++
++
+ class RetrieverDataset:
+     def __init__(
+         self,
+@@ -55,11 +119,22 @@ class RetrieverDataset:
+             return torch.load(save_file)
+ 
+         triple_score_dict = dict()
++        fast_results = None
++        if not os.environ.get('POLO_SLOW'):  # [POLO] fast + multi-process path extraction
++            import multiprocessing as mp
++            if 'fork' in mp.get_all_start_methods() and len(processed_dict_list) > 16:
++                with mp.get_context('fork').Pool(os.cpu_count() or 1) as pool:
++                    fast_results = pool.map(_fast_triple_scores, processed_dict_list, chunksize=8)
++            else:
++                fast_results = [_fast_triple_scores(x) for x in tqdm(processed_dict_list)]
+         for i in tqdm(range(len(processed_dict_list))):
+             sample_i = processed_dict_list[i]
+             sample_i_id = sample_i['id']
+-            triple_scores_i, max_path_length_i = self._extract_paths_and_score(
+-                sample_i)
++            if fast_results is not None:
++                triple_scores_i, max_path_length_i = fast_results[i]
++            else:
++                triple_scores_i, max_path_length_i = self._extract_paths_and_score(
++                    sample_i)
+ 
+             triple_score_dict[sample_i_id] = {
+                 'triple_scores': triple_scores_i,
+@@ -182,6 +257,11 @@ class RetrieverDataset:
+         text_encoder_name,
+         split
+     ):
++        # [POLO] local datasets: one global fp16 table, gathered lazily per sample.
++        global_path = f'data_files/{dataset_name}/emb/{text_encoder_name}/global.pth'
++        if os.path.exists(global_path):
++            return GlobalEmb(torch.load(global_path))
++
+         file_path = f'data_files/{dataset_name}/emb/{text_encoder_name}/{split}.pth'
+         dict_file = torch.load(file_path)
+         
+@@ -216,7 +296,10 @@ class RetrieverDataset:
+                 num_skipped += 1
+                 continue
+ 
+-            sample_i.update(emb_dict[sample_i_id])
++            if isinstance(emb_dict, GlobalEmb):  # [POLO] gathered in __getitem__
++                self.emb_dict = emb_dict
++            else:
++                sample_i.update(emb_dict[sample_i_id])
+ 
+             sample_i['a_entity'] = list(set(sample_i['a_entity']))
+             sample_i['a_entity_id_list'] = list(set(sample_i['a_entity_id_list']))
+@@ -241,7 +324,11 @@ class RetrieverDataset:
+         return len(self.processed_dict_list)
+     
+     def __getitem__(self, i):
+-        return self.processed_dict_list[i]
++        sample = self.processed_dict_list[i]
++        if hasattr(self, 'emb_dict') and 'q_emb' not in sample:  # [POLO]
++            sample = dict(sample)
++            sample.update(self.emb_dict.gather(sample))
++        return sample
+ 
+ def collate_retriever(data):
+     sample = data[0]
+diff --git a/retrieve/src/model/retriever.py b/retrieve/src/model/retriever.py
+index 74c6e33..3fb44b8 100644
+--- a/retrieve/src/model/retriever.py
++++ b/retrieve/src/model/retriever.py
+@@ -120,4 +120,10 @@ class Retriever(nn.Module):
+             h_e[t_id_tensor]
+         ], dim=1)
+         
++        # [POLO] multi-GPU: the triple MLP is independent per triple, so split the triples of this ONE
++        # sample over all visible GPUs (same maths/batch size as single GPU, just faster).
++        n_gpu = torch.cuda.device_count()
++        if n_gpu > 1 and h_triple.is_cuda and len(h_triple) >= 2048:
++            return nn.parallel.data_parallel(self.pred, h_triple, device_ids=list(range(n_gpu)),
++                                             output_device=h_triple.device.index)
+         return self.pred(h_triple)
+diff --git a/retrieve/train.py b/retrieve/train.py
+index 6abb36a..79991f7 100644
+--- a/retrieve/train.py
++++ b/retrieve/train.py
+@@ -16,6 +16,8 @@ from src.dataset.retriever import RetrieverDataset, collate_retriever
+ from src.model.retriever import Retriever
+ from src.setup import set_seed, prepare_sample
+ 
++SCALER = torch.cuda.amp.GradScaler()  # [POLO]
++
+ @torch.no_grad()
+ def eval_epoch(config, device, data_loader, model):
+     model.eval()
+@@ -27,9 +29,11 @@ def eval_epoch(config, device, data_loader, model):
+         num_non_text_entities, relation_embs, topic_entity_one_hot,\
+         target_triple_probs, a_entity_id_list = prepare_sample(device, sample)
+ 
+-        pred_triple_logits = model(
+-            h_id_tensor, r_id_tensor, t_id_tensor, q_emb, entity_embs,
+-            num_non_text_entities, relation_embs, topic_entity_one_hot).reshape(-1)
++        with torch.autocast('cuda', dtype=torch.float16):  # [POLO] fp16 autocast (speed)
++            pred_triple_logits = model(
++                h_id_tensor, r_id_tensor, t_id_tensor, q_emb, entity_embs,
++                num_non_text_entities, relation_embs, topic_entity_one_hot).reshape(-1)
++        pred_triple_logits = pred_triple_logits.float()
+         
+         # Triple ranking
+         sorted_triple_ids_pred = torch.argsort(
+@@ -75,15 +79,17 @@ def train_epoch(device, train_loader, model, optimizer):
+         if len(h_id_tensor) == 0:
+             continue
+ 
+-        pred_triple_logits = model(
+-            h_id_tensor, r_id_tensor, t_id_tensor, q_emb, entity_embs,
+-            num_non_text_entities, relation_embs, topic_entity_one_hot)
++        with torch.autocast('cuda', dtype=torch.float16):  # [POLO] fp16 autocast + loss scaling (speed)
++            pred_triple_logits = model(
++                h_id_tensor, r_id_tensor, t_id_tensor, q_emb, entity_embs,
++                num_non_text_entities, relation_embs, topic_entity_one_hot)
+         target_triple_probs = target_triple_probs.to(device).unsqueeze(-1)
+         loss = F.binary_cross_entropy_with_logits(
+-            pred_triple_logits, target_triple_probs)
++            pred_triple_logits.float(), target_triple_probs)
+         optimizer.zero_grad()
+-        loss.backward()
+-        optimizer.step()
++        SCALER.scale(loss).backward()
++        SCALER.step(optimizer)
++        SCALER.update()
+         
+         loss = loss.item()
+         epoch_loss += loss
+@@ -101,6 +107,7 @@ def main(args):
+     device = torch.device('cuda:0')
+     torch.set_num_threads(config['env']['num_threads'])
+     set_seed(config['env']['seed'])
++    torch.backends.cuda.matmul.allow_tf32 = True  # [POLO] speed (matters on Ampere+, harmless on T4)
+ 
+     ts = time.strftime('%b%d-%H:%M:%S', time.gmtime())
+     config_df = pd.json_normalize(config, sep='/')
+@@ -125,36 +132,44 @@ def main(args):
+     model = Retriever(emb_size, **config['retriever']).to(device)
+     optimizer = Adam(model.parameters(), **config['optimizer'])
+ 
+-    num_patient_epochs = 0
++    # [POLO] dev evaluation every EVAL_EVERY epochs; early stop after `patience` (10) consecutive evaluations whose
++    # triple_recall@100 is more than DROP_TOL (0.02) below the best one (a value back within the tolerance resets it)
++    EVAL_EVERY, DROP_TOL = 2, 0.02
++    num_bad_evals = 0
+     best_val_metric = 0
+     for epoch in range(config['train']['num_epochs']):
+-        num_patient_epochs += 1
+-        
+-        val_eval_dict = eval_epoch(config, device, val_loader, model)
+-        target_val_metric = val_eval_dict['triple_recall@100']
+-        
+-        if target_val_metric > best_val_metric:
+-            num_patient_epochs = 0
+-            best_val_metric = target_val_metric
+-            best_state_dict = {
+-                'config': config,
+-                'model_state_dict': model.state_dict()
+-            }
+-            torch.save(best_state_dict, os.path.join(exp_name, f'cpt.pth'))
+-
+-            val_log = {'val/epoch': epoch}
+-            for key, val in val_eval_dict.items():
+-                val_log[f'val/{key}'] = val
+-            wandb.log(val_log)
++        if epoch % EVAL_EVERY == 0:
++            val_eval_dict = eval_epoch(config, device, val_loader, model)
++            target_val_metric = val_eval_dict['triple_recall@100']
++
++            if target_val_metric > best_val_metric:
++                num_bad_evals = 0
++                best_val_metric = target_val_metric
++                best_state_dict = {
++                    'config': config,
++                    'model_state_dict': model.state_dict()
++                }
++                torch.save(best_state_dict, os.path.join(exp_name, f'cpt.pth'))
++
++                val_log = {'val/epoch': epoch}
++                for key, val in val_eval_dict.items():
++                    val_log[f'val/{key}'] = val
++                wandb.log(val_log)
++            elif target_val_metric < best_val_metric - DROP_TOL:
++                num_bad_evals += 1
++            else:
++                num_bad_evals = 0
++            print(f'[epoch {epoch}] val triple_recall@100 {target_val_metric:.4f} (best {best_val_metric:.4f}, '
++                  f'bad evals {num_bad_evals}/{config["train"]["patience"]})', flush=True)
+ 
+         train_log_dict = train_epoch(device, train_loader, model, optimizer)
+-        
++
+         train_log_dict.update({
+-            'num_patient_epochs': num_patient_epochs,
++            'num_patient_epochs': num_bad_evals,
+             'epoch': epoch
+         })
+         wandb.log(train_log_dict)
+-        if num_patient_epochs == config['train']['patience']:
++        if num_bad_evals >= config['train']['patience']:
+             break
+ 
+ if __name__ == '__main__':
+@@ -162,7 +177,7 @@ if __name__ == '__main__':
+     
+     parser = ArgumentParser()
+     parser.add_argument('-d', '--dataset', type=str, required=True, 
+-                        choices=['webqsp', 'cwq'], help='Dataset name')
++                        choices=['webqsp', 'cwq', 'adint', 'pharmkg'], help='Dataset name')
+     args = parser.parse_args()
+     
+     main(args)

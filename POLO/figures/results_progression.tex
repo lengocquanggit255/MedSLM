@@ -1,0 +1,54 @@
+% Progression from the policy baseline to the final MLP reranker (PrimeKG QA test set, n = 2,783).
+% Rows 4-9: mean of 3 seeds; row 10 (final, v24): mean of 5 seeds; rows 1-3: 3-seed test Hit@1 only (logs of those runs were not kept).
+% Steps come from different runs; run-to-run noise of a 3-seed mean is about 0.5 Hit@1.
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{rlrrrrrr}
+\toprule
+ & Model & \#feat. & dev H@1 & test H@1 & MRR & H@5 & F1 \\
+\midrule
+0 & Policy beam search (best-path score) & -- & 29.2 & 29.6 & 40.8 & 53.8 & 24.4 \\
+1 & + MLP reranker (path stats, semantic, degree, types, LSTM state, priors) & 22$^\dagger$ & -- & 37.4 & -- & -- & -- \\
+2 & + question-mention features & 27$^\dagger$ & -- & 41.3 & -- & -- & -- \\
+3 & \quad slim (drop LSTM state, types, degree, pair prior) & 21 & -- & 41.2 & -- & -- & -- \\
+4 & + BM25 question--node text match & 28 & 43.9 & 44.8 & 54.3 & 66.1 & 33.6 \\
+5 & + policy-feature dropout in training ($p=0.3$) & 28 & 45.3 & 45.9 & 55.4 & 67.0 & 34.5 \\
+6 & + constraint counts over mentioned entities & 35 & 47.8 & \textbf{48.8} & \textbf{57.8} & \textbf{68.8} & \textbf{37.1} \\
+7 & \quad prune 10 weak features & 25 & 48.1 & 48.3 & 57.4 & 68.6 & 36.9 \\
+8 & \quad remove feature attention & 25 & 47.9 & 48.4 & 57.4 & 68.3 & 36.9 \\
+\midrule
+9 & Minimal: path stats + entity prior + constraint counts (no BM25, semantic, mention match, dropout) & 13 & 42.3 & 41.8 & 52.0 & 64.2 & 32.1 \\
+10 & \quad prune 3 weak path statistics (\textbf{final}, 0.22\,M params, 5 seeds) & 10 & 41.8 & 41.6 & 51.7 & 63.8 & 32.1 \\
+\midrule
+ & \textit{Reference:} + fine-tuned BERT-Medium cross-encoder (1 seed) & 28 & 48.5 & 47.1 & 56.7 & 68.4 & 35.4 \\
+ & \textit{Upper bound:} gold answer in the candidate pool ($\approx$713) & -- & 85.4 & 84.4 & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\caption{From the RL path policy to the final reranker. \#feat.: numeric features per candidate (plus frozen question and node embeddings);
+$^\dagger$ also a 512-d LSTM state and 4 categorical embeddings. F1: best F1 over the top-$k$ cut-off.
+Rows 9--10 keep only the path statistics of the policy, the entity prior, the question-constraint counts and the frozen embeddings.}
+\label{tab:progression}
+\end{table}
+
+% Leave-one-group-out ablation of the final reranker (v24, 5 seeds each; same pools, same training recipe).
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+Model & dev H@1 & test H@1 & MRR & H@5 & F1 \\
+\midrule
+Final reranker (P + R + C + S) & 41.8 & \textbf{41.6}$_{\pm 0.9}$ & \textbf{51.7} & \textbf{63.8} & \textbf{32.1} \\
+\quad $-$ P path statistics (4) & 24.3 & 22.4$_{\pm 0.2}$ & 31.7 & 41.8 & 17.4 \\
+\quad $-$ C question constraints (4) & 37.3 & 36.8$_{\pm 1.3}$ & 46.9 & 58.9 & 28.0 \\
+\quad $-$ S entity embedding & 40.8 & 39.1$_{\pm 0.3}$ & 49.5 & 62.1 & 30.5 \\
+\quad $-$ R entity prior (2) & 39.7 & 39.3$_{\pm 0.1}$ & 49.7 & 62.1 & 30.3 \\
+\midrule
+Policy beam search (no reranker) & 29.2 & 29.6 & 40.8 & 53.8 & 24.4 \\
+\bottomrule
+\end{tabular}
+\caption{Leave-one-group-out ablation of the final reranker (mean of 5 seeds; subscript: seed s.d. of test Hit@1).
+$-$S zeroes the entity embedding $\tilde{\mathbf{e}}$ and $\tilde{\mathbf{q}}\odot\tilde{\mathbf{e}}$; the question embedding $\tilde{\mathbf{q}}$ is kept.}
+\label{tab:ablation}
+\end{table}

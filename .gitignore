@@ -1,0 +1,27 @@
+# secrets / local env
+.env
+*.env
+kaggle.json
+.venv/
+.kaggle-upload/
+
+# python
+__pycache__/
+*.pyc
+
+# data, caches, checkpoints, outputs (keep code only)
+*.pt
+*.pth
+*.ckpt
+*.npz
+*.npy
+*.pkl
+*.zip
+*.parquet
+kaggle_out/
+outputs/
+
+# generated figures (regenerate with POLO/figures/make_*.py)
+POLO/figures/*.png
+POLO/figures/*.pdf
+POLO/figures/*.svg
